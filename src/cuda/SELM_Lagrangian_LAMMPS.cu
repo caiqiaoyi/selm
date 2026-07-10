@@ -94,7 +94,7 @@ void Lagrangian_LAMMPS::initial(){
 }
 
 void Lagrangian_LAMMPS::final(){
-	delete m;
+	delete[] m;
 	CHECK_RUNTIME(cudaFree(d_x));
 	CHECK_RUNTIME(cudaFree(d_v));
 	CHECK_RUNTIME(cudaFree(d_f));

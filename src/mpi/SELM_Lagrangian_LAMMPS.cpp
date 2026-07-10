@@ -104,10 +104,10 @@ void Lagrangian_LAMMPS::run(){
 }
 
 void Lagrangian_LAMMPS::final(){
-	delete f_tmp;
-	delete m;
+	delete[] f_tmp;
+	delete[] m;
 	delete rand;
-	delete x_grid;
+	delete[] x_grid;
 	// 释放分配的通信域
     MPI_Comm_free(&lagcomm);
 }

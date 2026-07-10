@@ -83,7 +83,7 @@ void Selm::run(){
     }
 	// if(!rank) printf("\n");
 	MPI_Barrier(MPI_COMM_WORLD);
-	total_time=+MPI_Wtime();
+	total_time+=MPI_Wtime();
 	if(!rank) {
 		printf("process             %d\n",size);
 		printf("steps               %d\n",nsteps);

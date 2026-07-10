@@ -89,7 +89,7 @@ void Selm::run(){
 		CHECK_RUNTIME(cudaStreamSynchronize(lagrangian->stream));
     }
 	MPI_Barrier(MPI_COMM_WORLD);
-	total_time=+MPI_Wtime();
+	total_time+=MPI_Wtime();
 	printf("\n");
 	printf("dt: %f\n", deltaT);
 	printf("nGpu: 1\n");

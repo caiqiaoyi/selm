@@ -1,0 +1,17 @@
+# Build directories
+build/
+obj/
+# Hidden files and directories
+.*
+!.gitignore
+
+# AI
+AGENTS.md
+
+# Build artifacts
+compile_commands.json
+
+# Test file
+test_*
+*.vtk
+*.csv

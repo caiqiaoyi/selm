@@ -134,3 +134,7 @@ mpirun -np 4 ./selm_mpi
 - `src/mpi`: Source code for the MPI parallel implementation.
 - `src/cuda`: Source code for the CUDA GPU implementation.
 - `test/`: Contains example cases.
+
+## License
+
+This project is licensed under the terms of the GNU General Public License v2.0 only. See [LICENSE](LICENSE).

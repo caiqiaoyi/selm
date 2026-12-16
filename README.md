@@ -129,6 +129,44 @@ Use mpirun to specify the number of processes (e.g., 4):
 mpirun -np 4 ./selm_mpi
 ```
 
+### Model and execution assumptions
+
+The current solver advances Regime I on a fixed, three-dimensional periodic
+box with orthogonal axes and equal grid spacing in all directions. Rectangular
+boxes and different lower bounds are supported when
+`(boxhi[d] - boxlo[d]) / numMeshPtsPerDir[d]` is the same for every axis.
+`numMeshPtsPerDir` is required. The particle count, masses, box and time step
+must remain fixed during a run; the particle update advances translational
+positions and velocities.
+The grid/process combination must also be supported by the installed FFTW
+MPI planner. For example, FFTW 3.3.10 cannot create the batched stochastic
+transform with `numMeshPtsPerDir[0] = 1`; this configuration reports a plan
+creation error. A deterministic run only requires the scalar transform plans.
+
+Use the LAMMPS input script to configure particles, interactions and standard
+log/dump output. SELM performs time integration, so remove `run` commands and
+additional time integration fixes. The MPI version maintains identical LAMMPS
+replicas on all ranks and retains standard log/dump output on rank zero;
+configuration commands must produce the same particle state in every replica.
+Additional commands or fixes that write their own files require separate
+output paths or an appropriate configuration for replicated execution.
+The CUDA executable requires exactly one MPI process.
+
+The integrator uses the supplied numerical values directly. Choose mutually
+consistent units for `KB`, `T`, `rho`, `mu`, particle masses and LAMMPS force
+coefficients, as in the original SELM implementation. Set `SELM_Seed` explicitly
+for repeatable runs. If it is omitted with stochastic driving enabled, a
+time-based seed is chosen and shared by all MPI replicas. Compare stochastic
+results through their moments and covariances; random streams depend on the
+backend and MPI decomposition.
+
+### Correctness regression checks
+
+The regression checks exercise the production numerical kernels, real MPI
+communication and the CUDA host adapter. See
+[test/regression/README.md](test/regression/README.md) for dependencies,
+coverage and the distinction between host checks and native GPU validation.
+
 ## Project Structure
 
 - `src/mpi`: Source code for the MPI parallel implementation.

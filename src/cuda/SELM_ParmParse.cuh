@@ -66,11 +66,15 @@ public:
 
         std::istringstream iss(it->second);
         if constexpr (std::is_arithmetic_v<T> || std::is_same_v<T, std::string>) {
-            iss >> value;
+            if (!(iss >> value)) {
+                throw std::runtime_error("Invalid value for key: " + key);
+            }
         } else {
             static_assert(std::is_array_v<T>, "Only single values or arrays are supported");
             processArray(iss, value);
         }
+        iss >> std::ws;
+        if (!iss.eof()) throw std::runtime_error("Unexpected data for key: " + key);
     }
     
     template<typename T>
@@ -82,11 +86,15 @@ public:
 
         std::istringstream iss(it->second);
         if constexpr (std::is_arithmetic_v<T> || std::is_same_v<T, std::string>) {
-            iss >> value;
+            if (!(iss >> value)) {
+                throw std::runtime_error("Invalid value for key: " + key);
+            }
         } else {
             static_assert(std::is_array_v<T>, "Only single values or arrays are supported");
             processArray(iss, value);
         }
+        iss >> std::ws;
+        if (!iss.eof()) throw std::runtime_error("Unexpected data for key: " + key);
 		return 0;
     }
 

@@ -6,7 +6,12 @@
 
 #include "lammps.h"
 #include "update.h"
+#include "domain.h"
 
+#include <climits>
+#include <cmath>
+#include <ctime>
+#include <stdexcept>
 #include <string>
 #include <mpi.h>
 
@@ -26,7 +31,13 @@ Selm::Selm(){
     pp.get("LagrangianType",LagrangianType);
     pp.get("EulerianType",EulerianType);
     pp.query("flagStochasticDriving",flagStochasticDriving);
-	pp.query("SELM_Seed",SELM_Seed);
+	if(pp.query("SELM_Seed",SELM_Seed) && flagStochasticDriving)
+        SELM_Seed = 1 + time(nullptr) % 900000000;
+    if(SELM_Seed <= 0)
+        throw runtime_error("SELM_Seed must be positive");
+    if(nsteps < 0 || !isfinite(rho) || rho <= 0 || !isfinite(mu) || mu < 0 ||
+       !isfinite(KB) || KB < 0 || !isfinite(T) || T < 0)
+        throw runtime_error("Invalid SELM time steps or physical parameters");
     if(LagrangianType=="Lagrangian_LAMMPS"){
         lagrangian = new Lagrangian_LAMMPS();
         lagrangian->selm = this;
@@ -36,14 +47,32 @@ Selm::Selm(){
 		pp.query("writeParticalX",lagrangian->writeParticalX);
         deltaT = lagrangian->lmp->update->dt; 
     }else{
-        lagrangian = nullptr;
+        throw runtime_error("Unsupported LagrangianType: " + LagrangianType);
     }
     if(EulerianType=="Eulerian_Period"){
         eulerian = new Eulerian_Period();
         eulerian->selm = this;
         pp.get("numMeshPtsPerDir", eulerian->dim);
     }else{
-        eulerian = nullptr;
+        throw runtime_error("Unsupported EulerianType: " + EulerianType);
+    }
+    if(!isfinite(deltaT) || deltaT <= 0)
+        throw runtime_error("The LAMMPS time step must be positive");
+    long long N = 1;
+    for(int d=0; d<3; d++){
+        if(eulerian->dim[d] <= 0) throw runtime_error("Mesh dimensions must be positive");
+        N *= eulerian->dim[d];
+        if(N > INT_MAX/6) throw runtime_error("Mesh exceeds the supported integer index range");
+    }
+    Domain *domain = lagrangian->lmp->domain;
+    if(domain->dimension != 3 || !domain->xperiodic || !domain->yperiodic ||
+       !domain->zperiodic || domain->xy != 0 || domain->xz != 0 || domain->yz != 0)
+        throw runtime_error("Eulerian_Period requires a three-dimensional orthogonal periodic box");
+    double dx = (domain->boxhi[0]-domain->boxlo[0])/eulerian->dim[0];
+    for(int d=1; d<3; d++){
+        double h = (domain->boxhi[d]-domain->boxlo[d])/eulerian->dim[d];
+        if(fabs(h-dx) > 1e-12*dx)
+            throw runtime_error("Eulerian_Period requires equal grid spacing in all directions");
     }
 }
 
@@ -94,5 +123,5 @@ void Selm::run(){
 	printf("dt: %f\n", deltaT);
 	printf("nGpu: 1\n");
 	printf("Total time: %fs\n", total_time);
-	printf("Total time average: %fs\n", total_time/nsteps);
+	printf("Total time average: %fs\n", nsteps ? total_time/nsteps : 0.0);
 }

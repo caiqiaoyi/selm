@@ -14,7 +14,7 @@ using namespace SELM;
 void Eulerian_Period::initial(){
     cur_u = 0;
     cudaDeviceSetLimit(cudaLimitPrintfFifoSize, 10*1024*1024); // 10MB
-	// 初始化dx，假定各维的dx,hi,lo,Nx Ny Nz都是一样的
+	// 初始化dx，假定各维的网格间距相同
 	dx=(selm->lagrangian->hi[0]-selm->lagrangian->lo[0])/dim[0];
 	// 总的元素数量
 	int N=dim[0]*dim[1]*dim[2];
@@ -23,11 +23,11 @@ void Eulerian_Period::initial(){
 	// 初始化stream
 	CHECK_RUNTIME(cudaStreamCreate(&stream));
 	// 初始化cufft plan
-	cufftPlan3d(&plan_D2Z, dim[2], dim[1], dim[0], CUFFT_D2Z);
-	cufftPlan3d(&plan_Z2D, dim[2],dim[1],dim[0], CUFFT_Z2D);
+	CHECK_CUFFT(cufftPlan3d(&plan_D2Z, dim[2], dim[1], dim[0], CUFFT_D2Z));
+	CHECK_CUFFT(cufftPlan3d(&plan_Z2D, dim[2],dim[1],dim[0], CUFFT_Z2D));
 	// 将计划与stream绑定
-	cufftSetStream(plan_D2Z,stream);
-	cufftSetStream(plan_Z2D,stream);
+	CHECK_CUFFT(cufftSetStream(plan_D2Z,stream));
+	CHECK_CUFFT(cufftSetStream(plan_Z2D,stream));
 	// 每个维度需要分配的内存大小
 	size_t size=sizeof(double)*N*3;
 	// 在GPU中为u和f分配内存，并初始化u为0
@@ -53,7 +53,8 @@ void Eulerian_Period::initial(){
 		// 分配d_states的内存
 		size=sizeof(curandState)*N2;
 		CHECK_RUNTIME(cudaMalloc((void**)&d_states,size));
-		initCurandStates<<<1+(N2-1)/128,128,0,stream>>>(d_states,selm->SELM_Seed,N2,1);
+		// 与粒子的随机数序列使用互不重叠的区间
+		initCurandStates<<<1+(N2-1)/128,128,0,stream>>>(d_states,selm->SELM_Seed,N2,3ULL*selm->lagrangian->nlocal);
 		CHECK_RUNTIME(cudaStreamSynchronize(stream));
 	}
 	// 3d D2Z的维度
@@ -67,9 +68,9 @@ void Eulerian_Period::initial(){
 	// 输出数组的维度
 	int onembed[3]={dim[2],dim[1],dim[0]/2+1};
 	// 批次为3,输入输出步长为1
-	cufftPlanMany(&plan_Z2D_three,3,n,onembed,1,odist,inembed,1,idist,CUFFT_Z2D,3);
+	CHECK_CUFFT(cufftPlanMany(&plan_Z2D_three,3,n,onembed,1,odist,inembed,1,idist,CUFFT_Z2D,3));
 	// 将计划与stream绑定
-	cufftSetStream(plan_Z2D_three,stream);
+	CHECK_CUFFT(cufftSetStream(plan_Z2D_three,stream));
 	// 生成力
 	compute_f();
 	CHECK_RUNTIME(cudaStreamSynchronize(stream));
@@ -85,9 +86,9 @@ void Eulerian_Period::final(){
 	CHECK_RUNTIME(cudaFree(d_sum));
 	CHECK_RUNTIME(cudaFree(d_states));
 	CHECK_RUNTIME(cudaStreamDestroy(stream));
-	cufftDestroy(plan_D2Z);
-	cufftDestroy(plan_Z2D);
-	cufftDestroy(plan_Z2D_three);
+	CHECK_CUFFT(cufftDestroy(plan_D2Z));
+	CHECK_CUFFT(cufftDestroy(plan_Z2D));
+	CHECK_CUFFT(cufftDestroy(plan_Z2D_three));
 }
 
 Eulerian_Period::~Eulerian_Period(){}
@@ -110,11 +111,11 @@ void Eulerian_Period::run(){
 	// 计算散度
 	div<<<gridsize,blocksize,0,stream>>>(d_u[cur_u],dim[0],dim[1],dim[2],dx,d_p);
 	// 计算d2z
-	cufftExecD2Z(plan_D2Z, d_p, (cufftDoubleComplex*)d_workarea);
+	CHECK_CUFFT(cufftExecD2Z(plan_D2Z, d_p, (cufftDoubleComplex*)d_workarea));
 	// 对数据进行缩放
 	d2z_data_transform<<<gridsize2,blocksize,0,stream>>>((double2*)d_workarea,dim[0],dim[1],dim[2],dx);
 	// 计算z2d
-	cufftExecZ2D(plan_Z2D, (cufftDoubleComplex*)d_workarea, d_p);
+	CHECK_CUFFT(cufftExecZ2D(plan_Z2D, (cufftDoubleComplex*)d_workarea, d_p));
 	// 计算u_{n+1}
 	uAsterisk2u<<<gridsize,blocksize,0,stream>>>(d_p,dim[0],dim[1],dim[2],dx,d_u[cur_u]);
 	// 计算各维的速度和
@@ -143,7 +144,7 @@ void Eulerian_Period::compute_f(){
 		//生成随机场
 		gthm_generate<<<gridsize2,blocksize,0,stream>>>((double2*)d_workarea,d_states,dim[0],dim[1],dim[2],dx);
 		// 计算z2d
-		cufftExecZ2D(plan_Z2D_three, (cufftDoubleComplex*)d_workarea, d_f);
+		CHECK_CUFFT(cufftExecZ2D(plan_Z2D_three, (cufftDoubleComplex*)d_workarea, d_f));
 		// 进行数据缩放
 		gthm_scale<<<gridsize,blocksize,0,stream>>>(d_f,scale,N);
 	}else{

@@ -11,7 +11,7 @@ add_executable(selm_cuda ${CUDA_SOURCES})
 # across multiple translation units).
 set_property(TARGET selm_cuda PROPERTY CUDA_SEPARABLE_COMPILATION ON)
 
-target_compile_features(selm_cuda PRIVATE cxx_std_17)
+target_compile_features(selm_cuda PRIVATE cxx_std_17 cuda_std_17)
 
 target_compile_options(selm_cuda PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3>

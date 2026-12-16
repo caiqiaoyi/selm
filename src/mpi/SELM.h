@@ -9,7 +9,7 @@ class Selm {
 		int rank;
 		int size;
         int timestep = 0;
-        int SELM_Seed;
+        int SELM_Seed = 123456;
 		double total_time;
 		double euler_time=0,lag_time=0;
 		double coupling_time=0,lag_update_time=0,lmp_time=0,lagcomm_time=0;

@@ -3,6 +3,7 @@
 
 #include "SELM_Eulerian.h"
 #include <fftw3-mpi.h>
+#include <vector>
 
 namespace LAMMPS_NS {
     class RanMars;
@@ -18,6 +19,10 @@ class Eulerian_Period: public Eulerian {
         virtual ~Eulerian_Period() override;
         LAMMPS_NS::RanMars *rand;
 		int rank;
+		int prev, succ;
+		std::vector<int> gthm_send_counts, gthm_send_displs, gthm_recv_counts, gthm_recv_displs;
+		std::vector<int> gthm_send_indices, gthm_recv_indices, gthm_local_indices, gthm_local_conjugates;
+		std::vector<double> gthm_send_buffer, gthm_recv_buffer;
 		double *workarea;
 		double *sum;
 		fftw_plan plan_r2c, plan_c2r;
@@ -34,6 +39,9 @@ class Eulerian_Period: public Eulerian {
 		void Sum(double *u);
 		void gthm_scale(double *in, double *out, double scale, int Nx, int Ny, int Nz);
 		void gthm_generate(fftw_complex *in, int Nx, int Ny, int Nz, double dx, int local_y_start, int local_y);
+		void prepare_halo();
+		void prepare_gthm();
+		void gthm_symmetrize(fftw_complex *in);
 };
 
 }

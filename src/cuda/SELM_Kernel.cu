@@ -60,6 +60,10 @@ void __global__ gthm_generate(double2 *in, curandState *states, int Nx, int Ny, 
 	int k1 = (Nz-k)%Nz;
 	int j1 = (Ny-j)%Ny;
 	int i1 = (Nx-i)%Nx;
+	// x=0和Nyquist平面内的共轭对也同时储存在半谱中
+	int n1 = (k1*Ny+j1)*N_x+i1;
+	bool stored_pair = (i == i1);
+	if(stored_pair && n > n1) return;
 	//实部和虚部的系数
 	double real,imag;
 	if(k1 != k || j1 != j || i1 != i){
@@ -78,6 +82,9 @@ void __global__ gthm_generate(double2 *in, curandState *states, int Nx, int Ny, 
 		val.x=curand_normal_double(&state) * real;
 		val.y=curand_normal_double(&state) * imag;
 		in[n]=val;
+		if(stored_pair && n != n1){
+			in[n1]=make_double2(val.x,-val.y);
+		}
 		in+=N;
 	}
 	// 将state写回
@@ -206,7 +213,7 @@ void __global__ subtract_mean(double *u, double *sum,int N){
 	}
 }
 
-void __global__ initCurandStates(curandState* states, unsigned long long seed, int N, int start){
+void __global__ initCurandStates(curandState* states, unsigned long long seed, int N, unsigned long long start){
     int n = blockIdx.x * blockDim.x + threadIdx.x;
     if (n < N) {
         curand_init(seed, start+n, 0, states+n);
@@ -299,22 +306,27 @@ void __global__ lagrangian_update(double *x,double *v,double *f,const double * c
 
 } */
 
-void __global__ lagrangian_update(double *x,double *v,double *f,const double * const __restrict__ m,double *u,double *u_f,curandState* states,double dx,double dt,int n_lag,int Nx,int Ny,int Nz,double lo,double hi,double upsilon,double coef,bool rand_flag){
+void __global__ lagrangian_update(double *x,double *v,double *f,const double * const __restrict__ m,double *u,double *u_f,curandState* states,double dx,double dt,int n_lag,int Nx,int Ny,int Nz,double3 lo,double upsilon,double coef,bool rand_flag){
 
 	// 全局索引, 总共ceil(nlocal*3/blockDim.x)个块, blockDim.x=384
 	int gid=blockIdx.x*blockDim.x+threadIdx.x;
     // 线程块内索引, 0到3*128-1
     int tid=threadIdx.x;
-	// 每个thread处理原子的一个维度，多余的thread退出
-	if(gid>=n_lag*3) return;
+	// 每个thread处理原子的一个维度
+	bool active = gid < n_lag*3;
 	// 使用共享内存储存x的网格坐标,blocksize为128*3
 	__shared__ double s_x[384];
 	// 每个线程对x的备份
-	double t_x=x[gid];
+	double t_x=0.0;
 	// 将x在网格中的坐标写入s_x
-	s_x[tid]=(t_x-lo)/dx;
+	if(active){
+		t_x=x[gid];
+		double lo_d=(tid%3==0)?lo.x:((tid%3==1)?lo.y:lo.z);
+		s_x[tid]=(t_x-lo_d)/dx;
+	}
 	// 确保s_x写入完成
 	__syncthreads();
+	if(!active) return;
 	// 总Eulerian点数量
 	int N = Nx*Ny*Nz;
 	// 每个thread开始位置的索引
@@ -358,14 +370,13 @@ void __global__ lagrangian_update(double *x,double *v,double *f,const double * c
 	f[gid]=t_f/dt;
 	// 更新x
 	double tmp_x=v[gid]*dt;
-	double L=hi-lo;
+	double L=dx*((tid%3==0)?Nx:((tid%3==1)?Ny:Nz));
 	// 某个粒子的位移超过盒子的一半代表模拟中出现了错误，可能是时间间隔太大
 	if(fabs(tmp_x)>L/2) {
 		printf("g.x: %d b.x: %d t.x:%d t.y: %d gid: %d dt: %f v[%d]: %f x[%d]: %f L: %f\n", gridDim.x,blockIdx.x,threadIdx.x,threadIdx.y,gid,dt,gid,v[gid],gid,x[gid],L);
 	}
 	t_x+=tmp_x;
-	if(t_x>hi) t_x-=L;
-	else if(t_x<lo) t_x+=L;
+	// 周期包裹由LAMMPS的pbc完成，同时更新image计数
 	x[gid]=t_x;
 	// 更新v
 	v[gid]+=t_f/m[gid/3];
@@ -387,30 +398,33 @@ double __device__ gamma(double rx,double ry,double rz,int Nx, int Ny,int Nz, dou
 		delta_k=1.0;
 		p[2]=p2+k;
 		r[2]=fabs(rz-p[2]);
-		p[2]=(Nz+p[2])%Nz;
+		p[2]%= Nz;
+		if(p[2]<0) p[2]+=Nz;
 		if(r[2]<1.0){
 			delta_k*=(3.0-2.0*r[2]+sqrt(1.0+4.0*r[2]*(1.0-r[2])))/8.0;
-		}else if(r[2]<2.0){
+		}else if(r[2]<=2.0){
 			delta_k*=(5.0-2.0*r[2]-sqrt(-7.0+4.0*r[2]*(3.0-r[2])))/8.0;
 		}
 		for(j=0;j<4;j++){
 			delta_j=delta_k;
 			p[1]=p1+j;
 			r[1]=fabs(ry-p[1]);
-			p[1]=(Ny+p[1])%Ny;
+			p[1]%= Ny;
+			if(p[1]<0) p[1]+=Ny;
 			if(r[1]<1.0){
 				delta_j*=(3.0-2.0*r[1]+sqrt(1.0+4.0*r[1]*(1.0-r[1])))/8.0;
-			}else if(r[1]<2.0){
+			}else if(r[1]<=2.0){
 				delta_j*=(5.0-2.0*r[1]-sqrt(-7.0+4.0*r[1]*(3.0-r[1])))/8.0;
 			}
 			for(i=0;i<4;i++){
 				delta_i=delta_j;
 				p[0]=p0+i;
 				r[0]=fabs(rx-p[0]);
-				p[0]=(Nx+p[0])%Nx;
+				p[0]%= Nx;
+				if(p[0]<0) p[0]+=Nx;
 				if(r[0]<1.0){
 					delta_i*=(3.0-2.0*r[0]+sqrt(1.0+4.0*r[0]*(1.0-r[0])))/8.0;
-				}else if(r[0]<2.0){
+				}else if(r[0]<=2.0){
 					delta_i*=(5.0-2.0*r[0]-sqrt(-7.0+4.0*r[0]*(3.0-r[0])))/8.0;
 				}
 				n=(p[2]*Ny+p[1])*Nx+p[0];
@@ -435,30 +449,33 @@ void __device__ lambda(double rx,double ry,double rz,int Nx, int Ny,int Nz, doub
 		delta_k=1.0;
 		p[2]=p2+k;
 		r[2]=fabs(rz-p[2]);
-		p[2]=(Nz+p[2])%Nz;
+		p[2]%= Nz;
+		if(p[2]<0) p[2]+=Nz;
 		if(r[2]<1.0){
 			delta_k*=(3.0-2.0*r[2]+sqrt(1.0+4.0*r[2]*(1.0-r[2])))/8.0;
-		}else if(r[2]<2.0){
+		}else if(r[2]<=2.0){
 			delta_k*=(5.0-2.0*r[2]-sqrt(-7.0+4.0*r[2]*(3.0-r[2])))/8.0;
 		}
 		for(j=0;j<4;j++){
 			delta_j=delta_k;
 			p[1]=p1+j;
 			r[1]=fabs(ry-p[1]);
-			p[1]=(Ny+p[1])%Ny;
+			p[1]%= Ny;
+			if(p[1]<0) p[1]+=Ny;
 			if(r[1]<1.0){
 				delta_j*=(3.0-2.0*r[1]+sqrt(1.0+4.0*r[1]*(1.0-r[1])))/8.0;
-			}else if(r[1]<2.0){
+			}else if(r[1]<=2.0){
 				delta_j*=(5.0-2.0*r[1]-sqrt(-7.0+4.0*r[1]*(3.0-r[1])))/8.0;
 			}
 			for(i=0;i<4;i++){
 				delta_i=delta_j;
 				p[0]=p0+i;
 				r[0]=fabs(rx-p[0]);
-				p[0]=(Nx+p[0])%Nx;
+				p[0]%= Nx;
+				if(p[0]<0) p[0]+=Nx;
 				if(r[0]<1.0){
 					delta_i*=(3.0-2.0*r[0]+sqrt(1.0+4.0*r[0]*(1.0-r[0])))/8.0;
-				}else if(r[0]<2.0){
+				}else if(r[0]<=2.0){
 					delta_i*=(5.0-2.0*r[0]-sqrt(-7.0+4.0*r[0]*(3.0-r[0])))/8.0;
 				}
 				n=(p[2]*Ny+p[1])*Nx+p[0];

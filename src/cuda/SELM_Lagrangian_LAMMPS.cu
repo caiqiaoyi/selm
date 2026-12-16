@@ -53,9 +53,9 @@ void Lagrangian_LAMMPS::initial(){
 	Atom* atom = lmp->atom;
     nlocal = atom->nlocal;
 	// 注意atom->x/v/f为[nlocal][3]类型
-    x = *atom->x;
-    v = *atom->v;
-    f = *atom->f;
+    x = nlocal ? *atom->x : nullptr;
+    v = nlocal ? *atom->v : nullptr;
+    f = nlocal ? *atom->f : nullptr;
 
 
 	// 盒子的尺寸，直接使用ammps中的指针
@@ -65,12 +65,18 @@ void Lagrangian_LAMMPS::initial(){
     m = new double[nlocal];
     for(int i=0; i<nlocal; i++){
 		// 注意atom->type一般只有几种，必须通过这种方式获取mass
-        m[i] = atom->mass[atom->type[i]];
+        m[i] = atom->rmass ? atom->rmass[i] : atom->mass[atom->type[i]];
+        if(!std::isfinite(m[i]) || m[i] <= 0.0){
+            fprintf(stderr,"Particle masses must be positive and finite.\n");
+            MPI_Abort(MPI_COMM_WORLD,1);
+        }
     }
-	// 初始化d_states为空指针
+	// 初始化GPU指针，允许没有粒子的流体模拟
+	d_x=d_v=d_f=d_m=nullptr;
 	d_states=nullptr;
 	// 创建流
 	CHECK_RUNTIME(cudaStreamCreate(&stream));
+	if(nlocal == 0) return;
 	// 初始化各个点的随机数state
 	if(selm->flagStochasticDriving){
 		CHECK_RUNTIME(cudaMalloc((void**)&d_states,sizeof(curandState)*nlocal*3));
@@ -109,27 +115,47 @@ void Lagrangian_LAMMPS::compute_f(){
 	// 需要传递x v f,因为lammps对f的计算需要用到x v f
 	size_t size = sizeof(double)*nlocal*3;
 	// 异步传输，d_x d_f d_v
-	CHECK_RUNTIME(cudaMemcpyAsync(x,d_x,size,cudaMemcpyDeviceToHost,stream));
-	CHECK_RUNTIME(cudaMemcpyAsync(v,d_v,size,cudaMemcpyDeviceToHost,stream));
-	CHECK_RUNTIME(cudaMemcpyAsync(f,d_f,size,cudaMemcpyDeviceToHost,stream));
+	if(nlocal){
+		CHECK_RUNTIME(cudaMemcpyAsync(x,d_x,size,cudaMemcpyDeviceToHost,stream));
+		CHECK_RUNTIME(cudaMemcpyAsync(v,d_v,size,cudaMemcpyDeviceToHost,stream));
+		CHECK_RUNTIME(cudaMemcpyAsync(f,d_f,size,cudaMemcpyDeviceToHost,stream));
+	}
 
 	// 确保传输完成
 	CHECK_RUNTIME(cudaStreamSynchronize(stream));
-	// 写入数据
+	// 输出前进行周期包裹，保留总作用力并更新image计数
+	if(writeParticalX && saveSkipSimulationData>0 && selm->timestep%saveSkipSimulationData==0){
+		if(lmp->domain->triclinic) lmp->domain->x2lamda(nlocal);
+		lmp->domain->pbc();
+		if(lmp->domain->triclinic) lmp->domain->lamda2x(nlocal);
+	}
 	writedata();
 	// 构建邻居节点，完成f的更新
-    int ntimestep=++lmp->update->ntimestep;
+    auto ntimestep=++lmp->update->ntimestep;
     lmp->update->integrate->setup_minimal(1);
+    // 邻居节点构建可能重新分配LAMMPS的原子数组
+    Atom *atom=lmp->atom;
+    if(atom->nlocal != nlocal){
+        fprintf(stderr,"Changing the number of particles during a SELM run is not supported.\n");
+        MPI_Abort(MPI_COMM_WORLD,1);
+    }
+    x = nlocal ? *atom->x : nullptr;
+    v = nlocal ? *atom->v : nullptr;
+    f = nlocal ? *atom->f : nullptr;
     // lmp->update->integrate->ev_set(ntimestep);
 	// lammps的输出
 	if (ntimestep == lmp->output->next){
 		lmp->output->write(ntimestep);
 	}
-	// 只需要传回f，lammps只用于完成f的更新
-	CHECK_RUNTIME(cudaMemcpyAsync(d_f,f,size,cudaMemcpyHostToDevice,stream));
+	// 同步周期包裹后的坐标和新的作用力
+	if(nlocal){
+		CHECK_RUNTIME(cudaMemcpyAsync(d_x,x,size,cudaMemcpyHostToDevice,stream));
+		CHECK_RUNTIME(cudaMemcpyAsync(d_f,f,size,cudaMemcpyHostToDevice,stream));
+	}
 }
 
 void Lagrangian_LAMMPS::run(){
+	if(nlocal == 0) return;
 	// dim3 blocksize(128,3);
 	// int gridsize=1+(nlocal-1)/128;
 	int blocksize = 384;
@@ -140,16 +166,16 @@ void Lagrangian_LAMMPS::run(){
 	double *u=selm->eulerian->d_u[selm->eulerian->cur_u];
 	double *u_f=selm->eulerian->d_f;
 	int *dim=selm->eulerian->dim;
-	lagrangian_update<<<gridsize,blocksize,0,stream>>>(d_x,d_v,d_f,d_m,u,u_f,d_states,dx,selm->deltaT,nlocal,dim[0],dim[1],dim[2],lo[0],hi[0],upsilon,coef,selm->flagStochasticDriving);
+	lagrangian_update<<<gridsize,blocksize,0,stream>>>(d_x,d_v,d_f,d_m,u,u_f,d_states,dx,selm->deltaT,nlocal,dim[0],dim[1],dim[2],make_double3(lo[0],lo[1],lo[2]),upsilon,coef,selm->flagStochasticDriving);
 }
 
 
 void Lagrangian_LAMMPS::writedata(){
 	if(saveSkipSimulationData>0&&selm->timestep%saveSkipSimulationData==0){
 		int i;
-		double *af=*lmp->atom->f;
-		double *ax=*lmp->atom->x;
-		double *av=*lmp->atom->v;
+		double *af=f;
+		double *ax=x;
+		double *av=v;
 		if(writeParticalF){
 			FILE *file=fopen("particleF.dat","a");
 			for(i=0;i<nlocal;i++){

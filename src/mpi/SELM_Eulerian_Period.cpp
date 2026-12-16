@@ -11,6 +11,8 @@
 #include <fftw3-mpi.h>
 #include <fftw3.h>
 #include <math.h>
+#include <stdexcept>
+#include <string>
 
 using namespace LAMMPS_NS;
 using namespace SELM;
@@ -29,12 +31,21 @@ void Eulerian_Period::initial(){
 	local_z_start=tmp[1];
 	local_y=tmp[2];
 	local_y_start=tmp[3];
-	workarea=fftw_alloc_real(alloc_local*2);
+	prepare_halo();
+	if(selm->flagStochasticDriving) prepare_gthm();
+	workarea=fftw_alloc_real(alloc_local ? alloc_local*2 : 1);
+	if(!workarea) throw std::runtime_error("Unable to allocate FFTW workspace");
 	// 创建fftw plan
-    plan_c2r_three = fftw_mpi_plan_many_dft_c2r(3,dim_real,3,FFTW_MPI_DEFAULT_BLOCK,FFTW_MPI_DEFAULT_BLOCK, (fftw_complex*)workarea, workarea, MPI_COMM_WORLD, FFTW_ESTIMATE | FFTW_MPI_TRANSPOSED_IN);
+    plan_c2r_three = nullptr;
+    if(selm->flagStochasticDriving)
+        plan_c2r_three = fftw_mpi_plan_many_dft_c2r(3,dim_real,3,FFTW_MPI_DEFAULT_BLOCK,FFTW_MPI_DEFAULT_BLOCK, (fftw_complex*)workarea, workarea, MPI_COMM_WORLD, FFTW_ESTIMATE | FFTW_MPI_TRANSPOSED_IN);
 	plan_r2c = fftw_mpi_plan_dft_r2c_3d(dim[2],dim[1],dim[0],workarea,(fftw_complex*)workarea,MPI_COMM_WORLD,FFTW_ESTIMATE | FFTW_MPI_TRANSPOSED_OUT);
 	plan_c2r = fftw_mpi_plan_dft_c2r_3d(dim[2],dim[1],dim[0],(fftw_complex*)workarea,workarea,MPI_COMM_WORLD,FFTW_ESTIMATE | FFTW_MPI_TRANSPOSED_IN);
-	// 初始化dx，假定各维的dx,hi,lo,Nx Ny Nz都是一样的
+	if(!plan_r2c || !plan_c2r || (selm->flagStochasticDriving && !plan_c2r_three))
+		throw std::runtime_error("FFTW MPI plan creation failed for grid " +
+			std::to_string(dim[0])+"x"+std::to_string(dim[1])+"x"+std::to_string(dim[2])+
+			" on "+std::to_string(selm->size)+" processes");
+	// 初始化dx，各维网格间距相同
 	dx=(selm->lagrangian->hi[0]-selm->lagrangian->lo[0])/dim[0];
 	// 总的元素数量，延z维划分
 	int N=dim[0]*dim[1]*local_z;
@@ -53,7 +64,7 @@ void Eulerian_Period::initial(){
 void Eulerian_Period::final(){
     fftw_destroy_plan(plan_r2c);
     fftw_destroy_plan(plan_c2r);
-    fftw_destroy_plan(plan_c2r_three);
+    if(plan_c2r_three) fftw_destroy_plan(plan_c2r_three);
 	fftw_free(workarea);
     delete rand;
 	delete[] head;
@@ -278,6 +289,115 @@ void Eulerian_Period::r2c_data_transform(fftw_complex *in, int Nx, int Ny, int N
 	}
 }
 
+// FFTW可以给部分进程分配空slab，halo只在非空slab之间传递
+void Eulerian_Period::prepare_halo(){
+	int p=selm->size;
+	std::vector<int> counts(p);
+	MPI_Allgather(&local_z,1,MPI_INT,counts.data(),1,MPI_INT,MPI_COMM_WORLD);
+	prev=succ=MPI_PROC_NULL;
+	if(local_z){
+		prev=(rank-1+p)%p;
+		while(!counts[prev]) prev=(prev-1+p)%p;
+		succ=(rank+1)%p;
+		while(!counts[succ]) succ=(succ+1)%p;
+	}
+}
+
+// 预计算半谱边界的共轭对，只交换kx=0及偶数Nx的Nyquist平面
+void Eulerian_Period::prepare_gthm(){
+	int p=selm->size;
+	int Nx=dim[0], Ny=dim[1], Nz=dim[2];
+	int N_x=Nx/2+1;
+	int local[2]={local_y_start,local_y};
+	std::vector<int> slabs(2*p), owner(Ny);
+	MPI_Allgather(local,2,MPI_INT,slabs.data(),2,MPI_INT,MPI_COMM_WORLD);
+	for(int r=0;r<p;r++){
+		for(int j=slabs[2*r];j<slabs[2*r]+slabs[2*r+1];j++) owner[j]=r;
+	}
+	std::vector<std::vector<int>> send_indices(p), send_targets(p);
+	gthm_local_indices.clear();
+	gthm_local_conjugates.clear();
+	for(int j=local_y_start;j<local_y_start+local_y;j++){
+		int j1=(Ny-j)%Ny;
+		for(int k=0;k<Nz;k++){
+			int k1=(Nz-k)%Nz;
+			if(j*Nz+k>=j1*Nz+k1) continue;
+			int peer=owner[j1];
+			for(int b=0;b<1+(Nx%2==0);b++){
+				int i=b*(Nx/2);
+				int source=((j-local_y_start)*Nz+k)*N_x*3+i*3;
+				int target=((j1-slabs[2*peer])*Nz+k1)*N_x*3+i*3;
+				if(peer==rank){
+					gthm_local_indices.push_back(source);
+					gthm_local_conjugates.push_back(target);
+				}else{
+					send_indices[peer].push_back(source);
+					send_targets[peer].push_back(target);
+				}
+			}
+		}
+	}
+	gthm_send_counts.resize(p);
+	gthm_send_displs.resize(p);
+	gthm_recv_counts.resize(p);
+	gthm_recv_displs.resize(p);
+	for(int r=0;r<p;r++) gthm_send_counts[r]=send_indices[r].size();
+	MPI_Alltoall(gthm_send_counts.data(),1,MPI_INT,gthm_recv_counts.data(),1,MPI_INT,MPI_COMM_WORLD);
+	int nsend=0, nrecv=0;
+	for(int r=0;r<p;r++){
+		gthm_send_displs[r]=nsend;
+		gthm_recv_displs[r]=nrecv;
+		nsend+=gthm_send_counts[r];
+		nrecv+=gthm_recv_counts[r];
+	}
+	gthm_send_indices.resize(nsend);
+	gthm_recv_indices.resize(nrecv);
+	std::vector<int> targets(nsend);
+	for(int r=0;r<p;r++){
+		for(int n=0;n<gthm_send_counts[r];n++){
+			int ind=gthm_send_displs[r]+n;
+			gthm_send_indices[ind]=send_indices[r][n];
+			targets[ind]=send_targets[r][n];
+		}
+	}
+	MPI_Alltoallv(targets.data(),gthm_send_counts.data(),gthm_send_displs.data(),MPI_INT,
+		gthm_recv_indices.data(),gthm_recv_counts.data(),gthm_recv_displs.data(),MPI_INT,MPI_COMM_WORLD);
+	gthm_send_buffer.resize(6*nsend);
+	gthm_recv_buffer.resize(6*nrecv);
+	for(int r=0;r<p;r++){
+		gthm_send_counts[r]*=6;
+		gthm_recv_counts[r]*=6;
+		gthm_send_displs[r]*=6;
+		gthm_recv_displs[r]*=6;
+	}
+}
+
+void Eulerian_Period::gthm_symmetrize(fftw_complex *in){
+	for(size_t n=0;n<gthm_local_indices.size();n++){
+		int source=gthm_local_indices[n], target=gthm_local_conjugates[n];
+		for(int d=0;d<3;d++){
+			in[target+d][0]=in[source+d][0];
+			in[target+d][1]=-in[source+d][1];
+		}
+	}
+	for(size_t n=0;n<gthm_send_indices.size();n++){
+		int source=gthm_send_indices[n];
+		for(int d=0;d<3;d++){
+			gthm_send_buffer[6*n+2*d]=in[source+d][0];
+			gthm_send_buffer[6*n+2*d+1]=-in[source+d][1];
+		}
+	}
+	MPI_Alltoallv(gthm_send_buffer.data(),gthm_send_counts.data(),gthm_send_displs.data(),MPI_DOUBLE,
+		gthm_recv_buffer.data(),gthm_recv_counts.data(),gthm_recv_displs.data(),MPI_DOUBLE,MPI_COMM_WORLD);
+	for(size_t n=0;n<gthm_recv_indices.size();n++){
+		int target=gthm_recv_indices[n];
+		for(int d=0;d<3;d++){
+			in[target+d][0]=gthm_recv_buffer[6*n+2*d];
+			in[target+d][1]=gthm_recv_buffer[6*n+2*d+1];
+		}
+	}
+}
+
 // 生成gthm,输入数组in为local_y*Nz*(Nx/2+1)*3
 void Eulerian_Period::gthm_generate(fftw_complex *in, int Nx, int Ny, int Nz, double dx, int local_y_start, int local_y){
 	// 要处理的元素相对于in的地址偏移
@@ -319,6 +439,7 @@ void Eulerian_Period::gthm_generate(fftw_complex *in, int Nx, int Ny, int Nz, do
 			}
 		}
 	}
+	gthm_symmetrize(in);
 }
 
 //Nz=local_z
@@ -346,14 +467,8 @@ void Eulerian_Period::gthm_scale(double *in, double *out, double scale, int Nx, 
 }
 
 void Eulerian_Period::distribute_head(double *in,int many){
-	// 获取进程rank和总的进程数p
-	int r;
-	int p;
-	MPI_Comm_rank(MPI_COMM_WORLD,&r);
-	MPI_Comm_size(MPI_COMM_WORLD,&p);
+	if(!local_z) return;
 	// 每个进程发送最后一层数据给后一个进程succ，并从前一个进程prev接收数据
-	int prev=(r-1+p)%p;
-	int succ=(r+1+p)%p;
 	// 需要发送的数据量
 	int Nyx=dim[1]*dim[0];
 	// 总的元素数量
@@ -367,16 +482,8 @@ void Eulerian_Period::distribute_head(double *in,int many){
 }
 
 void Eulerian_Period::distribute_head_p(double *in){
-	// 获取进程rank和总的进程数p
-	int r;
-	int p;
-	MPI_Comm_rank(MPI_COMM_WORLD,&r);
-	MPI_Comm_size(MPI_COMM_WORLD,&p);
+	if(!local_z) return;
 	// 每个进程发送最后一层数据给后一个进程succ，并从前一个进程prev接收数据
-	int prev=(r-1+p)%p;
-	int succ=(r+1+p)%p;
-	// 需要发送的数据量
-	int Nyx=dim[1]*dim[0];
 	// p是local_z*Ny*N_x维数组
 	int N_x=(dim[0]/2+1)*2;
 	int N_yx=dim[1]*N_x;
@@ -386,14 +493,8 @@ void Eulerian_Period::distribute_head_p(double *in){
 }
 
 void Eulerian_Period::distribute_tail(double *in,int many){
-	// 获取进程rank和总的进程数p
-	int r;
-	int p;
-	MPI_Comm_rank(MPI_COMM_WORLD,&r);
-	MPI_Comm_size(MPI_COMM_WORLD,&p);
+	if(!local_z) return;
 	// 每个进程发送第一层数据给前一个进程prev，并从后一个进程succ接收数据
-	int prev=(r-1+p)%p;
-	int succ=(r+1+p)%p;
 	// 需要发送的数据量
 	int Nyx=dim[1]*dim[0];
 	// 总的元素数量

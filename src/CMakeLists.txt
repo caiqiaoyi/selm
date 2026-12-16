@@ -1,13 +1,17 @@
 cmake_minimum_required(VERSION 3.18)
 
+option(BUILD_MPI  "Build the MPI version  (selm_mpi)"  ON)
+option(BUILD_CUDA "Build the CUDA version (selm_cuda)" ON)
+
 # ---------------------------------------------------------------------------
 # GPU architecture auto-detection
 # Must be set BEFORE project() so CMake's CUDA compiler probing picks it up.
 # ---------------------------------------------------------------------------
-if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.24")
+if(BUILD_CUDA AND NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND
+   CMAKE_VERSION VERSION_GREATER_EQUAL "3.24")
     # CMake 3.24+ can query the attached GPU directly at configure time.
     set(CMAKE_CUDA_ARCHITECTURES native)
-else()
+elseif(BUILD_CUDA AND NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     # Fallback: ask nvidia-smi for the compute capability (e.g. "7.5") and
     # strip the dot to get the arch number CMake expects (e.g. "75").
     execute_process(
@@ -29,9 +33,12 @@ else()
     endif()
 endif()
 
-project(SELM LANGUAGES CXX CUDA)
+project(SELM LANGUAGES CXX)
 
-message(STATUS "SELM: CUDA architectures = ${CMAKE_CUDA_ARCHITECTURES}")
+if(BUILD_CUDA)
+    enable_language(CUDA)
+    message(STATUS "SELM: CUDA architectures = ${CMAKE_CUDA_ARCHITECTURES}")
+endif()
 
 # ---------------------------------------------------------------------------
 # LAMMPS path — must be supplied by the user
@@ -49,12 +56,6 @@ if(NOT EXISTS "${LAMMPS_PATH}/lammps.h")
         "LAMMPS_PATH='${LAMMPS_PATH}' does not appear to be a valid LAMMPS src directory "
         "(lammps.h not found).")
 endif()
-
-# ---------------------------------------------------------------------------
-# Build options
-# ---------------------------------------------------------------------------
-option(BUILD_MPI  "Build the MPI version  (selm_mpi)"  ON)
-option(BUILD_CUDA "Build the CUDA version (selm_cuda)" ON)
 
 # ---------------------------------------------------------------------------
 # Subdirectories

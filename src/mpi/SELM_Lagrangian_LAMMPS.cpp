@@ -5,6 +5,7 @@
 #include "integrate.h"
 #include "input.h"
 #include "output.h"
+#include "dump.h"
 #include "random_mars.h"
 
 #include "SELM.h"
@@ -15,6 +16,7 @@
 #include <stdio.h>
 #include <math.h>
 #include <mpi.h>
+#include <stdexcept>
 
 using namespace LAMMPS_NS;
 using namespace SELM;
@@ -25,16 +27,29 @@ Lagrangian_LAMMPS::Lagrangian_LAMMPS(){
 	MPI_Comm_rank(MPI_COMM_WORLD,&rank);
 	// 为每个进程创建一个通信域
 	MPI_Comm_split(MPI_COMM_WORLD, rank, 0, &lagcomm);
-	const char *argv[]={"liblammps","-sc","none"};
-	// 创建lammps对象
-    lmp = new LAMMPS(3, (char **)argv, lagcomm);
-	// 必须以这种方式读取文件，直接使用命令行参数时单进程运行会有问题（MPI_Sendrecv）
-	lmp->input->file("Model.LAMMPS_script");
+	// 副本先读取并关闭输出，避免多个LAMMPS实例覆盖同一个文件
+	if(rank){
+		const char *argv[]={"liblammps","-sc","none","-log","none"};
+		lmp = new LAMMPS(5, (char **)argv, lagcomm);
+		lmp->input->file("Model.LAMMPS_script");
+		lmp->input->one("log none");
+		while(lmp->output->ndump) lmp->output->delete_dump(lmp->output->dump[0]->id);
+		lmp->update->restrict_output = 1;
+	}
+	MPI_Barrier(MPI_COMM_WORLD);
+	if(!rank){
+		const char *argv[]={"liblammps","-sc","none"};
+		lmp = new LAMMPS(3, (char **)argv, lagcomm);
+		// 直接使用命令行参数时单进程运行会有问题（MPI_Sendrecv）
+		lmp->input->file("Model.LAMMPS_script");
+	}
+	MPI_Barrier(MPI_COMM_WORLD);
 }
 
 Lagrangian_LAMMPS::~Lagrangian_LAMMPS(){
 	// 释放内存
     delete lmp;
+	MPI_Comm_free(&lagcomm);
 }
 
 void Lagrangian_LAMMPS::initial(){
@@ -56,9 +71,9 @@ void Lagrangian_LAMMPS::initial(){
 	Atom* atom = lmp->atom;
     nlocal = atom->nlocal;
 	// 注意atom->x/v/f为[nlocal][3]类型
-    x = *atom->x;
-    v = *atom->v;
-    f = *atom->f;
+    x = nlocal ? *atom->x : nullptr;
+    v = nlocal ? *atom->v : nullptr;
+    f = nlocal ? *atom->f : nullptr;
 	// 盒子的尺寸
 	lo = lmp->domain->boxlo;
 	hi = lmp->domain->boxhi;
@@ -70,7 +85,8 @@ void Lagrangian_LAMMPS::initial(){
     m = new double[nlocal];
     for(int i=0; i<nlocal; i++){
 		// 注意atom->type一般只有几种，必须通过这种方式获取mass
-        m[i] = atom->mass[atom->type[i]];
+		m[i] = atom->rmass ? atom->rmass[i] : atom->mass[atom->type[i]];
+		if(!std::isfinite(m[i]) || m[i]<=0) throw std::runtime_error("Particle mass must be positive and finite");
     }
 	// NOTE:不同于标准库和curand，只要随机数种子是一样的，生成的正态分布序列就是一样的
     rand = new RanMars(lmp, selm->SELM_Seed);
@@ -78,10 +94,21 @@ void Lagrangian_LAMMPS::initial(){
 
 void Lagrangian_LAMMPS::compute_f(){
 	// 写入数据
+	if(writeParticalX && saveSkipSimulationData>0 && selm->timestep%saveSkipSimulationData==0){
+		if(lmp->domain->triclinic) lmp->domain->x2lamda(nlocal);
+		lmp->domain->pbc();
+		if(lmp->domain->triclinic) lmp->domain->lamda2x(nlocal);
+	}
 	if(!rank) writedata();
 	// 构建邻居节点，完成f的更新
     ++lmp->update->ntimestep;
     lmp->update->integrate->setup_minimal(1);
+	// ghost数量增长可能重新分配LAMMPS的原子数组
+	Atom* atom = lmp->atom;
+	if(atom->nlocal!=nlocal) throw std::runtime_error("Changing the number of particles is not supported");
+	x = nlocal ? *atom->x : nullptr;
+	v = nlocal ? *atom->v : nullptr;
+	f = nlocal ? *atom->f : nullptr;
 	if (!rank && lmp->update->ntimestep == lmp->output->next){
 		lmp->output->write(lmp->update->ntimestep);
 	}
@@ -108,8 +135,6 @@ void Lagrangian_LAMMPS::final(){
 	delete[] m;
 	delete rand;
 	delete[] x_grid;
-	// 释放分配的通信域
-    MPI_Comm_free(&lagcomm);
 }
 
 void Lagrangian_LAMMPS::lagrangian_update(double *u_f,double dx,int Nx,int Ny,int Nz,int local_z_start,int local_z_end,double upsilon,double coef,bool rand_flag){
@@ -136,7 +161,7 @@ void Lagrangian_LAMMPS::lagrangian_update(double *u_f,double dx,int Nx,int Ny,in
 	}
 
 	double tmp_x;
-	double L=hi[0]-lo[0];
+	double L;
 	// 更新f v x
 	for(i=0;i<N_lag;i++){
 		// 更新f
@@ -145,14 +170,13 @@ void Lagrangian_LAMMPS::lagrangian_update(double *u_f,double dx,int Nx,int Ny,in
 		f[i]=f_tmp[i]/dt;
 		// 更新x
 		tmp_x=v[i]*dt;
+		L=hi[i%3]-lo[i%3];
 		// 某个粒子的位移超过盒子的一半代表模拟中出现了错误，可能是时间间隔太大
 		if(fabs(tmp_x)>L/2) {
 			printf("Error:  The displacement of a particle exceeds half the size of the box\n");
 		}
-		tmp_x+=x[i];
-		if(tmp_x>hi[0]) tmp_x-=L;
-		else if(tmp_x<lo[0]) tmp_x+=L;
-		x[i]=tmp_x;
+		// 由LAMMPS的pbc更新周期坐标和image计数
+		x[i]+=tmp_x;
 		// 更新v
 		v[i]+=f_tmp[i]/m[i/3];
 	}
@@ -164,7 +188,7 @@ void Lagrangian_LAMMPS::compute_gamma(double *u,double dx,int Nx,int Ny,int Nz,i
 	int i,d;
 	// 初始化x_grid
 	for(i=0;i<N_lag;i++){
-		x_grid[i]=(x[i]-lo[0])/dx;
+		x_grid[i]=(x[i]-lo[i%3])/dx;
 	}
 	// 总Eulerian点数量
 	int N = Nx*Ny*(local_z_end-local_z_start);
@@ -194,32 +218,41 @@ double Lagrangian_LAMMPS::gamma(double rx,double ry,double rz,int Nx, int Ny,int
 		delta_k=1.0;
 		p[2]=p2+k;
 		r[2]=fabs(rz-p[2]);
-		p[2]=(Nz+p[2])%Nz;
+		p[2]%=Nz;
+		if(p[2]<0) p[2]+=Nz;
 		if(p[2]<local_z_start || p[2]>=local_z_end) continue;
 		if(r[2]<1.0){
 			delta_k*=(3.0-2.0*r[2]+sqrt(1.0+4.0*r[2]*(1.0-r[2])))/8.0;
 		}else if(r[2]<2.0){
 			delta_k*=(5.0-2.0*r[2]-sqrt(-7.0+4.0*r[2]*(3.0-r[2])))/8.0;
+		}else{
+			continue;
 		}
 		for(j=0;j<4;j++){
 			delta_j=delta_k;
 			p[1]=p1+j;
 			r[1]=fabs(ry-p[1]);
-			p[1]=(Ny+p[1])%Ny;
+			p[1]%=Ny;
+			if(p[1]<0) p[1]+=Ny;
 			if(r[1]<1.0){
 				delta_j*=(3.0-2.0*r[1]+sqrt(1.0+4.0*r[1]*(1.0-r[1])))/8.0;
 			}else if(r[1]<2.0){
 				delta_j*=(5.0-2.0*r[1]-sqrt(-7.0+4.0*r[1]*(3.0-r[1])))/8.0;
+			}else{
+				continue;
 			}
 			for(i=0;i<4;i++){
 				delta_i=delta_j;
 				p[0]=p0+i;
 				r[0]=fabs(rx-p[0]);
-				p[0]=(Nx+p[0])%Nx;
+				p[0]%=Nx;
+				if(p[0]<0) p[0]+=Nx;
 				if(r[0]<1.0){
 					delta_i*=(3.0-2.0*r[0]+sqrt(1.0+4.0*r[0]*(1.0-r[0])))/8.0;
 				}else if(r[0]<2.0){
 					delta_i*=(5.0-2.0*r[0]-sqrt(-7.0+4.0*r[0]*(3.0-r[0])))/8.0;
+				}else{
+					continue;
 				}
 				n=((p[2]-local_z_start)*Ny+p[1])*Nx+p[0];
 				rv+=u[n]*delta_i;
@@ -243,32 +276,41 @@ void Lagrangian_LAMMPS::lambda(double rx,double ry,double rz,int Nx, int Ny,int 
 		delta_k=1.0;
 		p[2]=p2+k;
 		r[2]=fabs(rz-p[2]);
-		p[2]=(Nz+p[2])%Nz;
+		p[2]%=Nz;
+		if(p[2]<0) p[2]+=Nz;
 		if(p[2]<local_z_start || p[2]>=local_z_end) continue;
 		if(r[2]<1.0){
 			delta_k*=(3.0-2.0*r[2]+sqrt(1.0+4.0*r[2]*(1.0-r[2])))/8.0;
 		}else if(r[2]<2.0){
 			delta_k*=(5.0-2.0*r[2]-sqrt(-7.0+4.0*r[2]*(3.0-r[2])))/8.0;
+		}else{
+			continue;
 		}
 		for(j=0;j<4;j++){
 			delta_j=delta_k;
 			p[1]=p1+j;
 			r[1]=fabs(ry-p[1]);
-			p[1]=(Ny+p[1])%Ny;
+			p[1]%=Ny;
+			if(p[1]<0) p[1]+=Ny;
 			if(r[1]<1.0){
 				delta_j*=(3.0-2.0*r[1]+sqrt(1.0+4.0*r[1]*(1.0-r[1])))/8.0;
 			}else if(r[1]<2.0){
 				delta_j*=(5.0-2.0*r[1]-sqrt(-7.0+4.0*r[1]*(3.0-r[1])))/8.0;
+			}else{
+				continue;
 			}
 			for(i=0;i<4;i++){
 				delta_i=delta_j;
 				p[0]=p0+i;
 				r[0]=fabs(rx-p[0]);
-				p[0]=(Nx+p[0])%Nx;
+				p[0]%=Nx;
+				if(p[0]<0) p[0]+=Nx;
 				if(r[0]<1.0){
 					delta_i*=(3.0-2.0*r[0]+sqrt(1.0+4.0*r[0]*(1.0-r[0])))/8.0;
 				}else if(r[0]<2.0){
 					delta_i*=(5.0-2.0*r[0]-sqrt(-7.0+4.0*r[0]*(3.0-r[0])))/8.0;
+				}else{
+					continue;
 				}
 				n=((p[2]-local_z_start)*Ny+p[1])*Nx+p[0];
 				u_f[n]-=f*delta_i;
@@ -278,7 +320,7 @@ void Lagrangian_LAMMPS::lambda(double rx,double ry,double rz,int Nx, int Ny,int 
 }
 
 void Lagrangian_LAMMPS::writedata(){
-	if(saveSkipSimulationData>0&&selm->timestep%saveSkipSimulationData==0){
+	if(nlocal>0&&saveSkipSimulationData>0&&selm->timestep%saveSkipSimulationData==0){
 		int i;
 		double *af=*lmp->atom->f;
 		double *ax=*lmp->atom->x;
